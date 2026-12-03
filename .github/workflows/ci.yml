@@ -58,6 +58,143 @@ jobs:
       - name: Validate the signed PDF independently
         run: python scripts/validate_signature.py ci-test/test.pdf.signed.pdf ci-test/certs/ci.crt
 
+      # Long-term validation (#38): a test PKI with its own CRL and OCSP responder on 127.0.0.1,
+      # the DigiCert TSA for the signature and the archive time-stamp.
+      - name: E2E PAdES B-LT / B-LTA validated with pyhanko (offline, DSS only)
+        env:
+          DOC_SIGNER_TSA: http://timestamp.digicert.com
+        run: |
+          set -euo pipefail
+          bash scripts/ltv_pki.sh ci-test/pki
+          (cd ci-test/pki && python -m http.server 8080 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          (cd ci-test/pki && openssl ocsp -index index.txt -port 127.0.0.1:8081 -rsigner ocsp.pem -rkey ocsp.key -CA root.pem -ndays 1 >/dev/null 2>&1 &)
+          sleep 2
+          mkdir -p ci-test/ltv-certs
+          cp ci-test/pki/leaf.p12 ci-test/ltv-certs/
+          THUMB=$(openssl x509 -in ci-test/pki/leaf.pem -outform der | openssl sha1 | awk '{print $NF}' | tr '[:lower:]' '[:upper:]')
+          for level in LTV LTA; do
+            cp tests/fixtures/minimal.pdf "ci-test/$level.pdf"
+            env "DOC_SIGNER_$level=1" DOC_SIGNER_CERTS_DIR="$GITHUB_WORKSPACE/ci-test/ltv-certs" DOC_SIGNER_PASS=test \
+              DOC_SIGNER_THUMB="$THUMB" DOC_SIGNER_TEST_PDF="$GITHUB_WORKSPACE/ci-test/$level.pdf" \
+              cargo test signs_with -- --include-ignored --nocapture
+          done
+          python scripts/validate_signature.py ci-test/LTV.pdf.signed.pdf ci-test/pki/root.pem --expect-lt
+          python scripts/validate_signature.py ci-test/LTA.pdf.signed.pdf ci-test/pki/root.pem --expect-lta
+
+      # Encrypted PDFs (#37): RC4-40/128, AES-128/256, user and owner passwords, restricted permissions.
+      - name: E2E encrypted PDFs validated with pyhanko
+        run: |
+          set -euo pipefail
+          sign() {
+            cp "tests/fixtures/encrypted/$1" "ci-test/$1"
+            DOC_SIGNER_TEST_PDF="$GITHUB_WORKSPACE/ci-test/$1" DOC_SIGNER_PDF_PASSWORD="$2" cargo test signs_with -- --include-ignored --nocapture
+            python scripts/validate_signature.py "ci-test/$1.signed.pdf" ci-test/certs/ci.crt --password "$2"
+          }
+          sign rc4-40-owner.pdf ""
+          sign rc4-128-user.pdf user
+          sign aes-128-owner.pdf ""
+          sign aes-256-user.pdf user
+          sign aes-256-no-signing.pdf owner
+
+      # XAdES for XML (#41): enveloped XAdES-B-T, validated by signxml (an independent implementation).
+      - name: E2E XAdES validated with signxml
+        env:
+          DOC_SIGNER_TSA: http://timestamp.digicert.com
+        run: |
+          set -euo pipefail
+          pip install signxml
+          printf '<?xml version="1.0" encoding="UTF-8"?>\n<Invoice xmlns="urn:example:invoice">\n  <ID>CI-1</ID>\n  <Note>Тест</Note>\n</Invoice>\n' > ci-test/invoice.xml
+          # signxml validates the chain strictly (keyUsage etc.), so use a proper CA + leaf.
+          bash scripts/ltv_pki.sh ci-test/xades-pki
+          mkdir -p ci-test/xades-certs
+          cp ci-test/xades-pki/leaf.p12 ci-test/xades-certs/
+          THUMB=$(openssl x509 -in ci-test/xades-pki/leaf.pem -outform der | openssl sha1 | awk '{print $NF}' | tr '[:lower:]' '[:upper:]')
+          DOC_SIGNER_CERTS_DIR="$GITHUB_WORKSPACE/ci-test/xades-certs" DOC_SIGNER_PASS=test DOC_SIGNER_THUMB="$THUMB" \
+            DOC_SIGNER_TEST_XML="$GITHUB_WORKSPACE/ci-test/invoice.xml" cargo test xades_with -- --include-ignored --nocapture
+          python scripts/validate_xades.py ci-test/invoice.xml.signed.xml ci-test/xades-pki/root.pem
+
+      # Signatures inside ODF (#39) and OOXML (#40) documents, validated by LibreOffice itself.
+      - name: E2E ODF and OOXML signatures validated with LibreOffice
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc python3-uno
+          mkdir -p ci-test/odf
+          /usr/bin/python3 scripts/validate_office.py create ci-test/odf
+          THUMB=$(openssl x509 -in ci-test/xades-pki/leaf.pem -outform der | openssl sha1 | awk '{print $NF}' | tr '[:lower:]' '[:upper:]')
+          for ext in odt ods; do
+            DOC_SIGNER_CERTS_DIR="$GITHUB_WORKSPACE/ci-test/xades-certs" DOC_SIGNER_PASS=test DOC_SIGNER_THUMB="$THUMB" \
+              DOC_SIGNER_TEST_ODF="$GITHUB_WORKSPACE/ci-test/odf/test.$ext" cargo test odf_with -- --include-ignored --nocapture
+          done
+          /usr/bin/python3 scripts/validate_office.py verify 2 ci-test/odf/test.odt.signed.odt ci-test/odf/test.ods.signed.ods
+          python - ci-test/odf/test.odt.signed.odt ci-test/odf/tampered.odt <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as src, zipfile.ZipFile(sys.argv[2], "w") as dst:
+              for f in src.infolist():
+                  data = src.read(f)
+                  dst.writestr(f, data.replace(b"Doc Signer", b"Doc Forger") if f.filename == "content.xml" else data)
+          PY
+          for ext in docx xlsx; do
+            DOC_SIGNER_CERTS_DIR="$GITHUB_WORKSPACE/ci-test/xades-certs" DOC_SIGNER_PASS=test DOC_SIGNER_THUMB="$THUMB" \
+              DOC_SIGNER_TEST_OOXML="$GITHUB_WORKSPACE/ci-test/odf/test.$ext" cargo test ooxml_with -- --include-ignored --nocapture
+          done
+          /usr/bin/python3 scripts/validate_office.py verify 2 ci-test/odf/test.docx.signed.docx ci-test/odf/test.xlsx.signed.xlsx
+          python - ci-test/odf/test.docx.signed.docx ci-test/odf/tampered.docx <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as src, zipfile.ZipFile(sys.argv[2], "w") as dst:
+              for f in src.infolist():
+                  data = src.read(f)
+                  dst.writestr(f, data.replace(b"Doc Signer", b"Doc Forger") if f.filename == "word/document.xml" else data)
+          PY
+          /usr/bin/python3 scripts/validate_office.py invalid ci-test/odf/tampered.odt ci-test/odf/tampered.docx
+
+      # Any file as CAdES .p7s / .p7m, verified by OpenSSL (#35).
+      - name: E2E .p7s / .p7m verified with OpenSSL
+        run: |
+          set -euo pipefail
+          printf 'Doc Signer CI - arbitrary file\n' > ci-test/file.txt
+          DOC_SIGNER_TEST_PDF="$GITHUB_WORKSPACE/ci-test/file.txt" cargo test signs_file -- --include-ignored --nocapture
+          openssl cms -verify -binary -inform DER -in ci-test/file.txt.p7s -content ci-test/file.txt -CAfile ci-test/certs/ci.crt -purpose any -out /dev/null
+          openssl cms -verify -binary -inform DER -in ci-test/file.txt.p7m -CAfile ci-test/certs/ci.crt -purpose any -out ci-test/recovered.txt
+          cmp ci-test/file.txt ci-test/recovered.txt
+          echo tampered >> ci-test/file.txt
+          if openssl cms -verify -binary -inform DER -in ci-test/file.txt.p7s -content ci-test/file.txt -CAfile ci-test/certs/ci.crt -purpose any -out /dev/null; then
+            echo "tampered file verified - this must fail"; exit 1
+          fi
+
+      # ASiC-E container (#36): ZIP layout, manifest digests and the CAdES signature over the manifest.
+      - name: E2E .asice verified with Python zipfile and OpenSSL
+        run: |
+          set -euo pipefail
+          mkdir -p ci-test/asic
+          printf 'Doc Signer CI - ASiC-E\n' > "ci-test/asic/договор 1.txt"
+          DOC_SIGNER_TEST_PDF="$GITHUB_WORKSPACE/ci-test/asic/договор 1.txt" cargo test asice_with -- --include-ignored --nocapture
+          python - "ci-test/asic/договор 1.txt.asice" ci-test/asic/x <<'PY'
+          import base64, hashlib, sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          assert z.testzip() is None
+          first = z.infolist()[0]
+          assert first.filename == "mimetype" and first.compress_type == zipfile.ZIP_STORED
+          assert z.read("mimetype") == b"application/vnd.etsi.asic-e+zip"
+          manifest = z.read("META-INF/ASiCManifest.xml").decode()
+          for n in z.namelist():
+              if n != "mimetype" and not n.startswith("META-INF/"):
+                  digest = base64.b64encode(hashlib.sha256(z.read(n)).digest()).decode()
+                  assert f"<ds:DigestValue>{digest}</ds:DigestValue>" in manifest, n
+          z.extractall(sys.argv[2])
+          print("ASiC-E layout OK:", z.namelist())
+          PY
+          openssl cms -verify -binary -inform DER -in ci-test/asic/x/META-INF/signature001.p7s -content ci-test/asic/x/META-INF/ASiCManifest.xml -CAfile ci-test/certs/ci.crt -purpose any -out /dev/null
+
+      # PAdES B-T with a real public TSA (#34).
+      - name: E2E with an RFC 3161 time-stamp
+        env:
+          DOC_SIGNER_TSA: http://timestamp.digicert.com
+        run: |
+          set -euo pipefail
+          cp tests/fixtures/minimal.pdf ci-test/tsa.pdf
+          DOC_SIGNER_TEST_PDF="$GITHUB_WORKSPACE/ci-test/tsa.pdf" cargo test signs_with -- --include-ignored --nocapture
+          python scripts/validate_signature.py ci-test/tsa.pdf.signed.pdf ci-test/certs/ci.crt --expect-timestamp
+
   test-windows:
     runs-on: windows-latest
     steps:
@@ -105,3 +242,19 @@ jobs:
 
       - name: Validate the signed PDF independently
         run: python scripts/validate_signature.py ci-test/test.pdf.signed.pdf ci-test/ci.cer
+
+      # Legacy CryptoAPI (CSP) key: the CryptSignHash path (#33).
+      - name: E2E with a legacy CSP key
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Subject "CN=Doc Signer CI CSP, O=Acme" `
+            -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+            -Provider "Microsoft Enhanced RSA and AES Cryptographic Provider" -KeySpec Signature `
+            -NotAfter (Get-Date).AddDays(30)
+          Export-Certificate -Cert $cert -FilePath ci-test/csp.cer | Out-Null
+          Copy-Item tests/fixtures/minimal.pdf ci-test/csp.pdf
+          $env:DOC_SIGNER_TEST_PDF = "$PWD\ci-test\csp.pdf"
+          $env:DOC_SIGNER_THUMB = $cert.Thumbprint
+          cargo test --release signs_with -- --include-ignored --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/validate_signature.py ci-test/csp.pdf.signed.pdf ci-test/csp.cer

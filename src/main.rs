@@ -1,12 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod asic;
+mod cades;
 mod certs;
 mod i18n;
+mod image_src;
+mod ltv;
 mod cms;
 mod fonts;
 mod pdf;
 mod preview;
+mod settings;
 mod stamp;
+mod style;
+mod style_ui;
+mod tsa;
+mod verify;
+mod xml;
+mod x509;
+mod odf;
+mod ooxml;
+mod xades;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,6 +70,20 @@ struct Doc {
     checked: bool,
     status: Status,
     placement: Option<Placement>,
+    /// Stamp size in points set by resizing on the page; `None` = the style's default size.
+    size: Option<Vec2>,
+    /// Style id for this document only; `None` = the selected style.
+    style: Option<String>,
+    /// PDF (PAdES, visible stamp) or any other file (CAdES `.p7s` / `.p7m`).
+    pdf: bool,
+    /// File size in bytes (shown for non-PDF files).
+    bytes: u64,
+    /// Password of an encrypted PDF, in memory only.
+    password: Option<String>,
+    /// Why an encrypted PDF cannot be used yet (offers the password prompt).
+    locked: Option<pdf::Locked>,
+    /// A signature file (.p7s, .p7m, ASiC) or an XML file that contains a signature.
+    sig_file: bool,
 }
 
 impl Doc {
@@ -73,11 +101,13 @@ enum Output {
 enum Level {
     Info,
     Ok,
+    Warn,
     Err,
 }
 
 enum JobMsg {
     Done(usize, Result<PathBuf, String>),
+    Warn(String),
     Finished,
 }
 
@@ -94,7 +124,23 @@ struct App {
     location: String,
     contact: String,
     visible: bool,
-    stamp_size: Vec2,
+    /// Add an RFC 3161 time-stamp (PAdES B-T) from `tsa_url`.
+    use_tsa: bool,
+    tsa_url: String,
+    /// With the TSA: add validation data (B-LT) and an archive time-stamp (B-LTA).
+    use_ltv: bool,
+    use_lta: bool,
+    /// Signature format for non-PDF files.
+    cades_format: cades::Format,
+    /// Signature format for XML files.
+    xml_format: xades::XmlFormat,
+    /// Sign ODF documents natively (otherwise like any other file).
+    odf_native: bool,
+    /// The same for OOXML (MS Office) documents.
+    ooxml_native: bool,
+    styles: style_ui::StyleUi,
+    /// Corner being dragged on the page preview and the fixed opposite corner (page points).
+    resizing: Option<(usize, egui::Pos2)>,
 
     output: Output,
     suffix: String,
@@ -103,8 +149,13 @@ struct App {
     log: Vec<(Level, String)>,
     previewer: preview::Previewer,
     page_tex: Option<(PathBuf, usize, Result<TextureHandle, String>)>,
-    stamp_tex: Option<(String, TextureHandle)>,
     job: Option<Receiver<JobMsg>>,
+    /// Open password prompt: document index, typed password, last error.
+    password_prompt: Option<(usize, String, Option<String>)>,
+    /// Signature verification running in the background (file name, result channel).
+    verify_job: Option<(String, Receiver<Result<Vec<verify::Report>, String>>)>,
+    /// Shown verification result (file name, reports or error).
+    verify_result: Option<(String, Result<Vec<verify::Report>, String>)>,
 }
 
 impl App {
@@ -121,15 +172,26 @@ impl App {
             location: String::new(),
             contact: String::new(),
             visible: true,
-            stamp_size: vec2(190.0, 62.0),
+            use_tsa: settings::get("tsa").as_deref() == Some("1"),
+            use_ltv: settings::get("ltv").as_deref() == Some("1"),
+            use_lta: settings::get("lta").as_deref() == Some("1"),
+            tsa_url: settings::get("tsa_url").filter(|u| !u.trim().is_empty()).unwrap_or_else(|| tsa::DEFAULT_URL.into()),
+            cades_format: cades::Format::from_code(settings::get("cades").as_deref().unwrap_or("p7s")),
+            xml_format: xades::XmlFormat::from_code(settings::get("xades").as_deref().unwrap_or("enveloped")),
+            odf_native: settings::get("odf").as_deref() != Some("cades"),
+            ooxml_native: settings::get("ooxml").as_deref() != Some("cades"),
+            styles: style_ui::StyleUi::new(),
+            resizing: None,
             output: Output::Suffix,
             suffix: t().default_suffix.into(),
             open_folder_after: false,
             log: Vec::new(),
             previewer: preview::Previewer::new(),
             page_tex: None,
-            stamp_tex: None,
             job: None,
+            password_prompt: None,
+            verify_job: None,
+            verify_result: None,
         };
         if !app.previewer.available() {
             app.push(Level::Info, t().pdfium_missing);
@@ -142,6 +204,30 @@ impl App {
             app.add_file(PathBuf::from(arg));
         }
         app
+    }
+
+    /// Values shown in the stamp preview (the signing thread uses the time of signing).
+    fn stamp_data(&self) -> style::StampData {
+        let cert = self.current_cert();
+        style::StampData {
+            name: cert.map(|c| c.subject.clone()).unwrap_or_else(|| t().sample_name.into()),
+            issuer: cert.map(|c| c.issuer.clone()).unwrap_or_default(),
+            reason: self.reason.clone(),
+            location: self.location.clone(),
+            contact: self.contact.clone(),
+            time: Local::now(),
+        }
+    }
+
+    fn doc_style(&self, d: &Doc) -> &style::Style {
+        d.style.as_deref().and_then(|id| self.styles.get(id)).unwrap_or_else(|| self.styles.current())
+    }
+
+    fn doc_size(&self, d: &Doc) -> Vec2 {
+        d.size.unwrap_or_else(|| {
+            let s = self.doc_style(d);
+            vec2(s.size.w, s.size.h)
+        })
     }
 
     fn push(&mut self, level: Level, msg: impl Into<String>) {
@@ -177,19 +263,25 @@ impl App {
 
     fn add_file(&mut self, path: PathBuf) {
         let is_pdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-        if !is_pdf {
-            self.push(Level::Err, format!("{}: {}", t().skipped_not_pdf, path.display()));
-            return;
-        }
         if self.docs.iter().any(|d| d.path == path) {
             return;
         }
-        let info = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| pdf::inspect(&b).map_err(|e| format!("{e:#}")));
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let sig_file = verify::is_signature_file(&path) || verify::is_signed_xml(&path) || odf::is_signed(&path) || ooxml::is_signed(&path);
+        let (info, locked) = if is_pdf {
+            inspect_pdf(&path, None)
+        } else {
+            // Any other file is signed as a whole (CAdES); one placeholder page keeps the PDF-only code paths safe.
+            let info = std::fs::File::open(&path)
+                .map(|_| PdfInfo { pages: vec![pdf::PageGeom { crop: [0.0, 0.0, 595.0, 842.0], rotate: 0 }], signatures: 0, encrypted: false })
+                .map_err(|e| e.to_string());
+            (info, None)
+        };
         if let Err(e) = &info {
             self.push(Level::Err, format!("{}: {e}", path.display()));
         }
         let checked = info.is_ok();
-        self.docs.push(Doc { path, info, checked, status: Status::Ready, placement: None });
+        self.docs.push(Doc { path, info, checked, status: Status::Ready, placement: None, size: None, style: None, pdf: is_pdf, bytes, password: None, locked, sig_file });
         if self.selected.is_none() {
             self.select(self.docs.len() - 1);
         }
@@ -205,33 +297,85 @@ impl App {
         };
     }
 
-    fn default_placement(&self, info: &PdfInfo) -> Placement {
+    fn default_placement(&self, info: &PdfInfo, size: Vec2) -> Placement {
         let page = info.pages.len() - 1;
         let (pw, ph) = info.pages[page].display_size();
         Placement {
             page,
-            x: (pw - self.stamp_size.x - MARGIN).max(0.0),
-            y: (ph - self.stamp_size.y - MARGIN).max(0.0),
+            x: (pw - size.x - MARGIN).max(0.0),
+            y: (ph - size.y - MARGIN).max(0.0),
         }
     }
 
     fn placement_for(&self, doc: &Doc) -> Option<Placement> {
         let info = doc.info.as_ref().ok()?;
-        let p = doc.placement.unwrap_or_else(|| self.default_placement(info));
+        let size = self.doc_size(doc);
+        let p = doc.placement.unwrap_or_else(|| self.default_placement(info, size));
         let (pw, ph) = info.pages[p.page].display_size();
         Some(Placement {
             page: p.page,
-            x: p.x.clamp(0.0, (pw - self.stamp_size.x).max(0.0)),
-            y: p.y.clamp(0.0, (ph - self.stamp_size.y).max(0.0)),
+            x: p.x.clamp(0.0, (pw - size.x).max(0.0)),
+            y: p.y.clamp(0.0, (ph - size.y).max(0.0)),
         })
     }
 
     fn pick_files(&mut self) {
-        if let Some(files) = rfd::FileDialog::new().add_filter(t().pdf_filter, &["pdf"]).set_title(t().pick_title).pick_files() {
+        let dialog = rfd::FileDialog::new().add_filter(t().pdf_filter, &["pdf"]).add_filter(t().all_files, &["*"]).set_title(t().pick_title);
+        if let Some(files) = dialog.pick_files() {
             for f in files {
                 self.add_file(f);
             }
         }
+    }
+
+    /// `file.ext.p7s` / `file.ext.p7m` next to a non-PDF file (never overwriting an existing one).
+    fn cades_output_path(&self, src: &Path) -> PathBuf {
+        let ext = self.cades_format.extension();
+        let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let dir = src.parent().unwrap_or(Path::new("."));
+        let mut p = dir.join(format!("{name}.{ext}"));
+        let mut n = 2;
+        while p.exists() {
+            p = dir.join(format!("{name} ({n}).{ext}"));
+            n += 1;
+        }
+        p
+    }
+
+    /// XAdES mode for a file, `None` = PDF or signed as any other file (CAdES).
+    fn xades_mode(&self, d: &Doc) -> Option<xades::Mode> {
+        if !d.pdf && odf::is_odf(&d.path) {
+            return self.odf_native.then_some(xades::Mode::Odf);
+        }
+        if !d.pdf && ooxml::is_ooxml(&d.path) {
+            return self.ooxml_native.then_some(xades::Mode::Ooxml);
+        }
+        if d.pdf || !xades::is_xml(&d.path) {
+            return None;
+        }
+        match self.xml_format {
+            xades::XmlFormat::Enveloped => Some(xades::Mode::Enveloped),
+            xades::XmlFormat::Detached => Some(xades::Mode::Detached),
+            xades::XmlFormat::Cades => None,
+        }
+    }
+
+    /// Enveloped, ODF and OOXML: like PDFs (suffix or overwrite); detached: `name.xml.xades.xml`.
+    fn xades_output_path(&self, src: &Path, mode: xades::Mode) -> PathBuf {
+        let dir = src.parent().unwrap_or(Path::new("."));
+        let (base, ext) = match mode {
+            xades::Mode::Enveloped | xades::Mode::Odf | xades::Mode::Ooxml if self.output == Output::Overwrite => return src.to_path_buf(),
+            xades::Mode::Odf | xades::Mode::Ooxml => (format!("{}{}", src.file_stem().unwrap_or_default().to_string_lossy(), self.suffix), src.extension().and_then(|e| e.to_str()).unwrap_or("odt")),
+            xades::Mode::Enveloped => (format!("{}{}", src.file_stem().unwrap_or_default().to_string_lossy(), self.suffix), "xml"),
+            xades::Mode::Detached => (src.file_name().unwrap_or_default().to_string_lossy().into_owned(), "xades.xml"),
+        };
+        let mut p = dir.join(format!("{base}.{ext}"));
+        let mut n = 2;
+        while p.exists() {
+            p = dir.join(format!("{base} ({n}).{ext}"));
+            n += 1;
+        }
+        p
     }
 
     fn output_path(&self, src: &Path) -> PathBuf {
@@ -251,53 +395,138 @@ impl App {
 
     fn start_signing(&mut self, ctx: &egui::Context) {
         let Some(cert) = self.current_cert().cloned() else { return };
-        let tasks: Vec<(usize, PathBuf, PathBuf, Option<pdf::Visible>)> = self
+        let cades_format = self.cades_format;
+        let asice = cades_format == cades::Format::Asice;
+        let container: Vec<(usize, PathBuf)> = if asice {
+            self.docs.iter().enumerate().filter(|(_, d)| d.checked && d.info.is_ok() && !d.pdf && self.xades_mode(d).is_none()).map(|(i, d)| (i, d.path.clone())).collect()
+        } else {
+            Vec::new()
+        };
+        let container_dst = container.first().map(|(_, p)| self.cades_output_path(p));
+        type Task = (usize, PathBuf, PathBuf, Option<(usize, [f32; 4])>, style::Style, bool, Option<String>, Option<xades::Mode>);
+        let tasks: Vec<Task> = self
             .docs
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.checked && d.info.is_ok())
+            .filter(|(_, d)| d.checked && d.info.is_ok() && (d.pdf || !asice || self.xades_mode(d).is_some()))
             .map(|(i, d)| {
-                let visible = if self.visible {
-                    self.placement_for(d).map(|p| pdf::Visible { page: p.page, rect: [p.x, p.y, self.stamp_size.x, self.stamp_size.y] })
+                let visible = if self.visible && d.pdf {
+                    let size = self.doc_size(d);
+                    self.placement_for(d).map(|p| (p.page, [p.x, p.y, size.x, size.y]))
                 } else {
                     None
                 };
-                (i, d.path.clone(), self.output_path(&d.path), visible)
+                let xml = self.xades_mode(d);
+                let dst = match xml {
+                    Some(mode) => self.xades_output_path(&d.path, mode),
+                    None if d.pdf => self.output_path(&d.path),
+                    None => self.cades_output_path(&d.path),
+                };
+                (i, d.path.clone(), dst, visible, self.doc_style(d).clone(), d.pdf, d.password.clone(), xml)
             })
             .collect();
-        if tasks.is_empty() {
+        if tasks.is_empty() && container.is_empty() {
             return;
         }
-        for (i, ..) in &tasks {
-            self.docs[*i].status = Status::Queued;
+        for i in tasks.iter().map(|t| t.0).chain(container.iter().map(|c| c.0)) {
+            self.docs[i].status = Status::Queued;
         }
-        self.push(Level::Info, t().signing_log.replace("{n}", &tasks.len().to_string()).replace("{cert}", &cert.subject));
+        let n = tasks.len() + container.len();
+        self.push(Level::Info, t().signing_log.replace("{n}", &n.to_string()).replace("{cert}", &cert.subject));
 
         let (tx, rx) = channel();
         self.job = Some(rx);
         let (reason, location, contact) = (self.reason.clone(), self.location.clone(), self.contact.clone());
+        let tsa_url = self.use_tsa.then(|| self.tsa_url.trim().to_string());
+        let (use_ltv, use_lta) = (self.use_tsa && self.use_ltv, self.use_tsa && self.use_ltv && self.use_lta);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let signer = certs::load_signer(&cert.thumbprint);
-            for (idx, src, dst, visible) in tasks {
+            for (idx, src, dst, visible, stamp_style, is_pdf, password, xml_mode) in tasks {
                 let result = (|| -> anyhow::Result<PathBuf> {
                     let signer = signer.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
                     let input = std::fs::read(&src)?;
+                    let ts = |v: &[u8]| tsa::timestamp(tsa_url.as_deref().unwrap_or(tsa::DEFAULT_URL), v).map(|t| t.token);
+                    let ts_ref: Option<pdf::Timestamper> = if tsa_url.is_some() { Some(&ts) } else { None };
+                    let sign = |d: &[u8]| certs::sign_data(&cert.thumbprint, d, signer.alg);
+                    let tmp = PathBuf::from(format!("{}.tmp", dst.display()));
+                    if let Some(mode) = xml_mode {
+                        let name = src.file_name().unwrap_or_default().to_string_lossy();
+                        let out = xades::sign(&input, &name, mode, signer, &sign, ts_ref)?;
+                        std::fs::write(&tmp, &out)?;
+                        std::fs::rename(&tmp, &dst)?;
+                        return Ok(dst);
+                    }
+                    if !is_pdf {
+                        let out = cades::sign(&input, cades_format, signer, &sign, ts_ref)?;
+                        std::fs::write(&tmp, &out)?;
+                        std::fs::rename(&tmp, &dst)?;
+                        return Ok(dst);
+                    }
+                    let time = Local::now();
+                    let visible = visible.map(|(page, rect)| {
+                        let data = style::StampData {
+                            name: cert.subject.clone(),
+                            issuer: cert.issuer.clone(),
+                            reason: reason.clone(),
+                            location: location.clone(),
+                            contact: contact.clone(),
+                            time,
+                        };
+                        pdf::Visible { page, rect, image: stamp::render(&stamp_style, &data, rect[2], rect[3], 4.0) }
+                    });
                     let req = pdf::SignRequest {
                         signer_name: cert.subject.clone(),
                         reason: reason.clone(),
                         location: location.clone(),
                         contact: contact.clone(),
-                        time: Local::now(),
+                        time,
                         visible,
+                        password: password.clone(),
                     };
-                    let out = pdf::sign_pdf(&input, &req, signer, &|d| certs::sign_data(&cert.thumbprint, d, signer.alg))?;
-                    let tmp = dst.with_extension("pdf.tmp");
+                    let mut out = pdf::sign_pdf(&input, &req, signer, &sign, ts_ref)?;
+                    if use_ltv {
+                        let name = src.file_name().unwrap_or_default().to_string_lossy();
+                        let archive = use_lta.then(|| tsa_url.as_deref().unwrap_or(tsa::DEFAULT_URL));
+                        match ltv::extend(&out, password.as_deref(), archive, &ltv::Http) {
+                            Ok((extended, warnings)) => {
+                                out = extended;
+                                for w in warnings {
+                                    let _ = tx.send(JobMsg::Warn(format!("{name}: {w}")));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(JobMsg::Warn(format!("{name}: {}: {e:#}", t().ltv_failed)));
+                            }
+                        }
+                    }
                     std::fs::write(&tmp, &out)?;
                     std::fs::rename(&tmp, &dst)?;
                     Ok(dst)
                 })();
                 let _ = tx.send(JobMsg::Done(idx, result.map_err(|e| format!("{e:#}"))));
+                ctx.request_repaint();
+            }
+            if let Some(dst) = container_dst {
+                let result = (|| -> anyhow::Result<PathBuf> {
+                    let signer = signer.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                    let paths: Vec<&Path> = container.iter().map(|(_, p)| p.as_path()).collect();
+                    let mut files = Vec::new();
+                    for (name, path) in asic::entry_names(&paths).into_iter().zip(&paths) {
+                        files.push((name, std::fs::read(path)?));
+                    }
+                    let ts = |v: &[u8]| tsa::timestamp(tsa_url.as_deref().unwrap_or(tsa::DEFAULT_URL), v).map(|t| t.token);
+                    let ts_ref: Option<pdf::Timestamper> = if tsa_url.is_some() { Some(&ts) } else { None };
+                    let out = asic::build(&files, signer, &|d| certs::sign_data(&cert.thumbprint, d, signer.alg), ts_ref)?;
+                    let tmp = PathBuf::from(format!("{}.tmp", dst.display()));
+                    std::fs::write(&tmp, &out)?;
+                    std::fs::rename(&tmp, &dst)?;
+                    Ok(dst)
+                })();
+                let result = result.map_err(|e| format!("{e:#}"));
+                for (idx, _) in &container {
+                    let _ = tx.send(JobMsg::Done(*idx, result.clone()));
+                }
                 ctx.request_repaint();
             }
             let _ = tx.send(JobMsg::Finished);
@@ -316,7 +545,7 @@ impl App {
                     last_ok = Some(p.clone());
                     if let Some(doc) = self.docs.get_mut(i) {
                         if doc.path == p {
-                            if let Ok(info) = std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| pdf::inspect(&b)) {
+                            if let Ok(info) = std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| pdf::inspect(&b, doc.password.as_deref())) {
                                 doc.info = Ok(info);
                             }
                         }
@@ -324,6 +553,7 @@ impl App {
                         doc.checked = false;
                     }
                 }
+                JobMsg::Warn(w) => self.push(Level::Warn, w),
                 JobMsg::Done(i, Err(e)) => {
                     let name = self.docs.get(i).map(|d| d.name()).unwrap_or_default();
                     self.push(Level::Err, format!("{name}: {e}"));
@@ -382,6 +612,9 @@ impl App {
 
         let mut remove = None;
         let mut select = None;
+        let mut unlock = None;
+        let mut verify_req: Option<(PathBuf, Option<String>)> = None;
+        let verifying = self.verify_job.is_some();
         let busy = self.job.is_some();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (i, doc) in self.docs.iter_mut().enumerate() {
@@ -403,6 +636,25 @@ impl App {
                             if ui.add_enabled(!busy, egui::Button::new("✖").small()).on_hover_text(t().remove_tip).clicked() {
                                 remove = Some(i);
                             }
+                            if doc.pdf {
+                            ui.menu_button("🎨", |ui| {
+                                ui.label(RichText::new(t().style.doc_style).strong());
+                                if ui.radio(doc.style.is_none(), t().style.use_selected).clicked() {
+                                    doc.style = None;
+                                    doc.size = None;
+                                    ui.close();
+                                }
+                                for s in self.styles.all() {
+                                    if ui.radio(doc.style.as_deref() == Some(s.id.as_str()), &s.name).clicked() {
+                                        doc.style = Some(s.id.clone());
+                                        doc.size = None;
+                                        ui.close();
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text(t().style.doc_style);
+                            }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let name = ui.add(egui::Label::new(RichText::new(doc.name()).strong()).truncate().sense(Sense::click()));
                                 if name.clicked() {
@@ -415,19 +667,42 @@ impl App {
                     let detail = match (&doc.info, &doc.status) {
                         (Err(e), _) => RichText::new(e).color(Color32::from_rgb(210, 60, 60)).small(),
                         (_, Status::Failed(e)) => RichText::new(e).color(Color32::from_rgb(210, 60, 60)).small(),
+                        (Ok(_), _) if !doc.pdf => {
+                            let size = human_size(doc.bytes);
+                            let text = match (xades::is_xml(&doc.path), self.xml_format) {
+                                _ if (self.odf_native && odf::is_odf(&doc.path)) || (self.ooxml_native && ooxml::is_ooxml(&doc.path)) => t().odf_detail.replace("{size}", &size),
+                                (true, xades::XmlFormat::Enveloped) => t().xml_detail_enveloped.replace("{size}", &size),
+                                (true, xades::XmlFormat::Detached) => t().xml_detail_detached.replace("{size}", &size),
+                                _ => t().other_file.replace("{size}", &size).replace("{ext}", self.cades_format.extension()),
+                            };
+                            RichText::new(text).weak().small()
+                        }
                         (Ok(info), _) => {
                             let mut s = t().pages.replace("{n}", &info.pages.len().to_string());
+                            if info.encrypted {
+                                s += &format!(" · {}", t().encrypted_note);
+                            }
                             if info.signatures > 0 {
                                 s += &format!(" · {}", t().already_signed.replace("{n}", &info.signatures.to_string()));
                             }
                             if doc.placement.is_some() {
                                 s += &format!(" · {}", t().placed);
                             }
+                            if let Some(st) = doc.style.as_deref().and_then(|id| self.styles.get(id)) {
+                                s += &format!(" · 🎨 {}", st.name);
+                            }
                             RichText::new(s).weak().small()
                         }
                     };
                     if ui.add(egui::Label::new(detail).sense(Sense::click())).clicked() {
                         select = Some(i);
+                    }
+                    if doc.locked.is_some() && ui.add_enabled(!busy, egui::Button::new(t().enter_password).small()).clicked() {
+                        unlock = Some(i);
+                    }
+                    let can_verify = matches!(&doc.info, Ok(info) if doc.pdf && info.signatures > 0) || doc.sig_file;
+                    if can_verify && ui.add_enabled(!verifying, egui::Button::new(t().verify.verify_btn).small()).on_hover_text(t().verify.verify_tip).clicked() {
+                        verify_req = Some((doc.path.clone(), doc.password.clone()));
                     }
                     if let Status::Signed(p) = &doc.status {
                         ui.horizontal(|ui| {
@@ -440,6 +715,9 @@ impl App {
                             if ui.small_button(t().reveal).clicked() {
                                 reveal(p);
                             }
+                            if ui.add_enabled(!verifying, egui::Button::new(t().verify.verify_btn).small()).on_hover_text(t().verify.verify_tip).clicked() {
+                                verify_req = Some((p.clone(), doc.password.clone()));
+                            }
                         });
                     }
                 });
@@ -447,6 +725,12 @@ impl App {
         });
         if let Some(i) = select {
             self.select(i);
+        }
+        if let Some(i) = unlock {
+            self.password_prompt = Some((i, String::new(), None));
+        }
+        if let Some((path, password)) = verify_req {
+            self.start_verify(path, password, ui.ctx());
         }
         if let Some(i) = remove {
             self.docs.remove(i);
@@ -462,8 +746,176 @@ impl App {
         }
     }
 
+    fn start_verify(&mut self, path: PathBuf, password: Option<String>, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.verify_job = Some((name, rx));
+        self.verify_result = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(verify::verify_file(&path, password.as_deref()).map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+    }
+
+    fn verify_window(&mut self, ctx: &egui::Context) {
+        let v = &t().verify;
+        let received = self.verify_job.as_ref().and_then(|(name, rx)| rx.try_recv().ok().map(|r| (name.clone(), r)));
+        if let Some((name, result)) = received {
+            match &result {
+                Ok(reports) => {
+                    let worst = reports.iter().map(|r| r.status()).max().unwrap_or(verify::Status::Ok);
+                    let (level, summary) = match worst {
+                        verify::Status::Ok => (Level::Ok, v.summary_ok),
+                        verify::Status::Warn => (Level::Warn, v.summary_warn),
+                        verify::Status::Fail => (Level::Err, v.summary_fail),
+                    };
+                    self.push(level, format!("{name}: {summary} ({})", reports.len()));
+                }
+                Err(e) => self.push(Level::Err, format!("{name}: {e}")),
+            }
+            self.verify_result = Some((name, result));
+            self.verify_job = None;
+        }
+        let color = |s: verify::Status| match s {
+            verify::Status::Ok => ("✔", Color32::from_rgb(40, 170, 80)),
+            verify::Status::Warn => ("⚠", Color32::from_rgb(220, 150, 0)),
+            verify::Status::Fail => ("✖", Color32::from_rgb(210, 60, 60)),
+        };
+        let title = match (&self.verify_job, &self.verify_result) {
+            (Some((name, _)), _) | (_, Some((name, _))) => v.window_title.replace("{name}", name),
+            _ => return,
+        };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(title).id(egui::Id::unique("verify-window")).open(&mut open).collapsible(false).resizable(true).default_width(620.0).default_height(480.0).show(ctx, |ui| {
+            match &self.verify_result {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(v.verifying);
+                    });
+                }
+                Some((_, Err(e))) => {
+                    ui.colored_label(Color32::from_rgb(210, 60, 60), e.as_str());
+                }
+                Some((_, Ok(reports))) => {
+                    egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(560.0).show(ui, |ui| {
+                        for r in reports {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let (icon, c) = color(r.status());
+                                let summary = match r.status() {
+                                    verify::Status::Ok => v.summary_ok,
+                                    verify::Status::Warn => v.summary_warn,
+                                    verify::Status::Fail => v.summary_fail,
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(icon).color(c).size(18.0));
+                                    ui.label(RichText::new(&r.title).strong().size(16.0));
+                                    ui.label(RichText::new(summary).color(c).strong());
+                                    if !r.level.is_empty() {
+                                        ui.label(RichText::new(format!("{}: {}", v.level, r.level)).weak());
+                                    }
+                                });
+                                egui::Grid::new(ui.scope_id().with(&r.title)).num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                                    for (k, val) in &r.facts {
+                                        ui.label(RichText::new(k).weak());
+                                        ui.add(egui::Label::new(val.as_str()).wrap());
+                                        ui.end_row();
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                for l in &r.checks {
+                                    let (icon, c) = color(l.status);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(icon).color(c));
+                                        ui.label(&l.text);
+                                    });
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                    });
+                    ui.label(RichText::new(v.revocation_note).weak().small());
+                }
+            }
+            ui.add_space(4.0);
+            if ui.button(v.close).clicked() {
+                close = true;
+            }
+        });
+        if !open || close {
+            self.verify_result = None;
+            self.verify_job = None;
+        }
+    }
+
+    fn password_window(&mut self, ctx: &egui::Context) {
+        let Some((idx, password, error)) = &mut self.password_prompt else { return };
+        let Some(doc) = self.docs.get(*idx) else {
+            self.password_prompt = None;
+            return;
+        };
+        let mut decision = None;
+        egui::Modal::new(egui::Id::unique("pdf-password")).show(ctx, |ui| {
+            ui.heading(t().password_title.replace("{name}", &doc.name()));
+            if let Some(locked) = doc.locked {
+                ui.label(locked.to_string());
+            }
+            let edit = ui.add(egui::TextEdit::singleline(password).password(true).desired_width(320.0));
+            edit.request_focus();
+            if let Some(e) = error {
+                ui.colored_label(Color32::from_rgb(210, 60, 60), e.as_str());
+            }
+            ui.label(RichText::new(t().password_hint).weak().small());
+            ui.horizontal(|ui| {
+                let ok = !password.is_empty();
+                if ui.add_enabled(ok, egui::Button::new(t().unlock)).clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    decision = Some(true);
+                }
+                if ui.button(t().style.cancel).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    decision = Some(false);
+                }
+            });
+        });
+        match decision {
+            Some(true) => {
+                let (idx, password) = (*idx, password.clone());
+                let (info, locked) = inspect_pdf(&self.docs[idx].path, Some(&password));
+                match info {
+                    Ok(info) => {
+                        let doc = &mut self.docs[idx];
+                        doc.info = Ok(info);
+                        doc.locked = None;
+                        doc.password = Some(password);
+                        doc.checked = true;
+                        doc.status = Status::Ready;
+                        self.password_prompt = None;
+                        self.page_tex = None;
+                        self.select(idx);
+                    }
+                    Err(e) => {
+                        // Still locked: keep the prompt open with the reason; other errors replace the card's.
+                        if locked.is_none() {
+                            self.docs[idx].info = Err(e.clone());
+                        }
+                        if let Some((_, pw, err)) = &mut self.password_prompt {
+                            pw.clear();
+                            *err = Some(e);
+                        }
+                    }
+                }
+            }
+            Some(false) => self.password_prompt = None,
+            None => {}
+        }
+    }
+
     fn settings_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        // No auto-shrink: content always takes exactly the panel width, so wide content (e.g. the
+        // style gallery) wraps instead of keeping a stale, wider layout from an earlier frame.
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.heading(t().cert_heading);
             let visible = self.visible_certs();
             let label = self.current_cert().map(|c| c.subject.clone()).unwrap_or_else(|| t().choose.into());
@@ -494,7 +946,7 @@ impl App {
                     ui.label(&c.issuer);
                     ui.end_row();
                     ui.label(RichText::new(t().valid).weak());
-                    let valid = format!("{} – {}", c.not_before.format("%d.%m.%Y"), c.not_after.format("%d.%m.%Y"));
+                    let valid = format!("{} - {}", c.not_before.format("%d.%m.%Y"), c.not_after.format("%d.%m.%Y"));
                     ui.label(if c.is_valid_now() { RichText::new(valid) } else { RichText::new(format!("{valid} {}", t().expired)).color(Color32::from_rgb(210, 60, 60)) });
                     ui.end_row();
                     ui.label(RichText::new(t().purpose).weak());
@@ -522,30 +974,61 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.contact).hint_text(t().contact_hint).desired_width(field_w));
                 ui.end_row();
             });
+            if ui.checkbox(&mut self.use_tsa, t().tsa_enable).on_hover_text(t().tsa_hint).changed() {
+                settings::set("tsa", if self.use_tsa { "1" } else { "0" });
+            }
+            ui.add_enabled_ui(self.use_tsa, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    let edit = ui.add(egui::TextEdit::singleline(&mut self.tsa_url).hint_text(tsa::DEFAULT_URL).desired_width(ui.available_width()));
+                    if edit.lost_focus() {
+                        if self.tsa_url.trim().is_empty() {
+                            self.tsa_url = tsa::DEFAULT_URL.into();
+                        }
+                        settings::set("tsa_url", self.tsa_url.trim());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    if ui.checkbox(&mut self.use_ltv, t().ltv_enable).on_hover_text(t().ltv_hint).changed() {
+                        settings::set("ltv", if self.use_ltv { "1" } else { "0" });
+                    }
+                });
+                ui.add_enabled_ui(self.use_ltv, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(44.0);
+                        if ui.checkbox(&mut self.use_lta, t().lta_enable).on_hover_text(t().lta_hint).changed() {
+                            settings::set("lta", if self.use_lta { "1" } else { "0" });
+                        }
+                    });
+                });
+            });
 
             ui.separator();
-            ui.heading(t().stamp_heading);
+            ui.heading(t().style.heading);
             ui.checkbox(&mut self.visible, t().stamp_enable);
+            let data = self.stamp_data();
             ui.add_enabled_ui(self.visible, |ui| {
+                self.styles.panel(ui, &data);
                 ui.label(RichText::new(t().stamp_hint).weak().small());
-                ui.add(egui::Slider::new(&mut self.stamp_size.x, 120.0..=320.0).text(t().width));
-                ui.add(egui::Slider::new(&mut self.stamp_size.y, 40.0..=120.0).text(t().height));
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(t().reset_pos).clicked() {
                         for d in &mut self.docs {
                             d.placement = None;
+                            d.size = None;
                         }
                     }
-                    let current = self.selected.and_then(|i| self.docs[i].placement);
+                    let current = self.selected.and_then(|i| self.docs[i].placement.map(|p| (p, self.docs[i].size)));
                     if ui
                         .add_enabled(current.is_some(), egui::Button::new(t().apply_all))
                         .on_hover_text(t().apply_all_tip)
                         .clicked()
                     {
-                        let p = current.unwrap();
+                        let (p, size) = current.unwrap();
                         for d in &mut self.docs {
                             if let Ok(info) = &d.info {
                                 d.placement = Some(Placement { page: p.page.min(info.pages.len() - 1), ..p });
+                                d.size = size;
                             }
                         }
                     }
@@ -563,6 +1046,48 @@ impl App {
                 });
             });
             ui.radio_value(&mut self.output, Output::Overwrite, t().output_overwrite);
+            if self.docs.iter().any(|d| !d.pdf) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t().other_files).strong());
+                let before = self.cades_format;
+                ui.radio_value(&mut self.cades_format, cades::Format::Detached, t().p7s_label);
+                ui.radio_value(&mut self.cades_format, cades::Format::Enveloping, t().p7m_label);
+                ui.radio_value(&mut self.cades_format, cades::Format::Asice, t().asice_label).on_hover_text(t().asice_hint);
+                if self.cades_format != before {
+                    settings::set("cades", self.cades_format.code());
+                }
+            }
+            if self.docs.iter().any(|d| !d.pdf && xades::is_xml(&d.path)) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t().xml_files).strong());
+                let before = self.xml_format;
+                ui.radio_value(&mut self.xml_format, xades::XmlFormat::Enveloped, t().xades_enveloped).on_hover_text(t().xades_hint);
+                ui.radio_value(&mut self.xml_format, xades::XmlFormat::Detached, t().xades_detached).on_hover_text(t().xades_hint);
+                ui.radio_value(&mut self.xml_format, xades::XmlFormat::Cades, t().xades_as_other);
+                if self.xml_format != before {
+                    settings::set("xades", self.xml_format.code());
+                }
+            }
+            if self.docs.iter().any(|d| !d.pdf && odf::is_odf(&d.path)) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t().odf_files).strong());
+                let before = self.odf_native;
+                ui.radio_value(&mut self.odf_native, true, t().odf_native).on_hover_text(t().odf_hint);
+                ui.radio_value(&mut self.odf_native, false, t().xades_as_other);
+                if self.odf_native != before {
+                    settings::set("odf", if self.odf_native { "native" } else { "cades" });
+                }
+            }
+            if self.docs.iter().any(|d| !d.pdf && ooxml::is_ooxml(&d.path)) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t().ooxml_files).strong());
+                let before = self.ooxml_native;
+                ui.radio_value(&mut self.ooxml_native, true, t().ooxml_native).on_hover_text(t().ooxml_hint);
+                ui.radio_value(&mut self.ooxml_native, false, t().xades_as_other);
+                if self.ooxml_native != before {
+                    settings::set("ooxml", if self.ooxml_native { "native" } else { "cades" });
+                }
+            }
             ui.checkbox(&mut self.open_folder_after, t().open_folder);
 
             ui.add_space(12.0);
@@ -593,23 +1118,11 @@ impl App {
         });
     }
 
-    fn stamp_texture(&mut self, ctx: &egui::Context) -> TextureHandle {
-        let name = self.current_cert().map(|c| c.subject.clone()).unwrap_or_else(|| t().sample_name.into());
-        let date = pdf::stamp_date(&Local::now());
-        let key = format!("{}|{name}|", i18n::current().code()) + &format!("{}|{}|{}|{}|{}", self.reason, self.location, self.stamp_size.x, self.stamp_size.y, &date[..16]);
-        if let Some((k, t)) = &self.stamp_tex {
-            if *k == key {
-                return t.clone();
-            }
-        }
-        let lines = stamp::lines(&name, &date, &self.reason, &self.location);
-        let mask = stamp::render(&lines, self.stamp_size.x, self.stamp_size.y, 3.0);
-        let [r, g, b] = stamp::INK;
-        let pixels = mask.alpha.iter().map(|&a| Color32::from_rgba_unmultiplied(r, g, b, a)).collect();
-        let img = egui::ColorImage::new([mask.width as usize, mask.height as usize], pixels);
-        let tex = ctx.load_texture("stamp", img, TextureOptions::LINEAR);
-        self.stamp_tex = Some((key, tex.clone()));
-        tex
+    fn stamp_texture(&mut self, ctx: &egui::Context, doc: usize) -> TextureHandle {
+        let data = self.stamp_data();
+        let s = self.doc_style(&self.docs[doc]).clone();
+        let size = self.doc_size(&self.docs[doc]);
+        self.styles.texture(ctx, "page", &s, &data, size.x, size.y, 3.0).0
     }
 
     fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -625,6 +1138,16 @@ impl App {
                 return;
             }
         };
+        if !self.docs[sel].pdf {
+            let msg = match self.xades_mode(&self.docs[sel]) {
+                Some(xades::Mode::Odf) => t().odf_hint.to_string(),
+                Some(xades::Mode::Ooxml) => t().ooxml_hint.to_string(),
+                Some(_) => t().xades_hint.to_string(),
+                None => t().no_preview_other.replace("{ext}", self.cades_format.extension()),
+            };
+            ui.centered_and_justified(|ui| ui.label(RichText::new(format!("📦\n\n{}\n\n{msg}", self.docs[sel].name())).weak().size(15.0)));
+            return;
+        }
         let n = info.pages.len();
         self.page = self.page.min(n - 1);
 
@@ -651,7 +1174,7 @@ impl App {
         if stale && self.previewer.available() {
             let tex = self
                 .previewer
-                .render(&path, self.page, 1400)
+                .render(&path, self.docs[sel].password.as_deref(), self.page, 1400)
                 .map(|img| ctx.load_texture("page", img, TextureOptions::LINEAR))
                 .map_err(|e| format!("{e:#}"));
             self.page_tex = Some((path.clone(), self.page, tex));
@@ -685,35 +1208,78 @@ impl App {
         if !self.visible {
             return;
         }
+        if resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        let size = self.doc_size(&self.docs[sel]);
         if (resp.clicked() || resp.dragged())
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let local = (pos - rect.min) / scale;
             self.docs[sel].placement = Some(Placement {
                 page: self.page,
-                x: (local.x - self.stamp_size.x / 2.0).clamp(0.0, (pw - self.stamp_size.x).max(0.0)),
-                y: (local.y - self.stamp_size.y / 2.0).clamp(0.0, (ph - self.stamp_size.y).max(0.0)),
+                x: (local.x - size.x / 2.0).clamp(0.0, (pw - size.x).max(0.0)),
+                y: (local.y - size.y / 2.0).clamp(0.0, (ph - size.y).max(0.0)),
             });
         }
         if let Some(p) = self.placement_for(&self.docs[sel]) {
             if p.page == self.page {
-                let srect = egui::Rect::from_min_size(rect.min + vec2(p.x, p.y) * scale, self.stamp_size * scale);
+                let srect = egui::Rect::from_min_size(rect.min + vec2(p.x, p.y) * scale, size * scale);
                 let explicit = self.docs[sel].placement.is_some();
-                let tex = self.stamp_texture(ctx);
-                painter.rect_filled(srect, 2.0, Color32::from_rgba_unmultiplied(230, 238, 255, 170));
+                let tex = self.stamp_texture(ctx, sel);
                 painter.image(tex.id(), srect, uv, Color32::WHITE);
-                let [r, g, b] = stamp::INK;
-                let stroke = Stroke::new(if explicit { 2.0 } else { 1.0 }, Color32::from_rgb(r, g, b));
-                painter.rect_stroke(srect, 2.0, stroke, StrokeKind::Outside);
+                // Placement frame (not part of the stamp).
+                let accent = ui.visuals().selection.bg_fill;
+                let stroke = Stroke::new(if explicit { 1.5 } else { 1.0 }, accent.gamma_multiply(0.8));
+                painter.rect_stroke(srect.expand(2.0), 2.0, stroke, StrokeKind::Outside);
                 if !explicit {
                     painter.text(srect.left_top() - vec2(0.0, 4.0), egui::Align2::LEFT_BOTTOM, t().default_pos, egui::FontId::proportional(11.0), Color32::GRAY);
                 }
+                self.resize_handles(ui, ctx, sel, rect, srect, scale, (pw, ph), size);
             } else {
                 painter.text(rect.center_top() + vec2(0.0, 12.0), egui::Align2::CENTER_TOP, t().stamp_on_page.replace("{n}", &(p.page + 1).to_string()), egui::FontId::proportional(13.0), Color32::GRAY);
             }
         }
-        if resp.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+
+    /// Corner handles on the stamp: drag to resize around the opposite corner. Shift keeps the
+    /// proportions; a round seal always does.
+    #[allow(clippy::too_many_arguments)]
+    fn resize_handles(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sel: usize, page: egui::Rect, srect: egui::Rect, scale: f32, (pw, ph): (f32, f32), size: Vec2) {
+        const MIN: Vec2 = vec2(30.0, 20.0);
+        let keep_aspect = self.doc_style(&self.docs[sel]).shape == style::Shape::Seal || ui.input(|i| i.modifiers.shift);
+        let corners = [srect.left_top(), srect.right_top(), srect.left_bottom(), srect.right_bottom()];
+        let accent = ui.visuals().selection.bg_fill;
+        for (ci, c) in corners.iter().enumerate() {
+            let hr = egui::Rect::from_center_size(*c, vec2(10.0, 10.0));
+            let h = ui.interact(hr, ui.scope_id().with(("stamp-resize", ci)), Sense::drag());
+            ui.painter().rect_filled(hr.shrink(1.0), 2.0, accent);
+            ui.painter().rect_stroke(hr.shrink(1.0), 2.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+            if h.hovered() || h.dragged() {
+                ctx.set_cursor_icon(if ci == 0 || ci == 3 { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw });
+            }
+            if h.drag_started() {
+                self.resizing = Some((ci, ((corners[3 - ci] - page.min) / scale).to_pos2()));
+            }
+            if h.dragged()
+                && let (Some((_, anchor)), Some(pos)) = (self.resizing, h.interact_pointer_pos())
+            {
+                let cur = ((pos - page.min) / scale).to_pos2();
+                let mut w = (cur.x - anchor.x).abs().clamp(MIN.x, pw);
+                let mut hh = (cur.y - anchor.y).abs().clamp(MIN.y, ph);
+                if keep_aspect {
+                    let a = size.x / size.y;
+                    if w / hh > a { hh = (w / a).min(ph) } else { w = (hh * a).min(pw) }
+                }
+                let x = if cur.x < anchor.x { anchor.x - w } else { anchor.x };
+                let y = if cur.y < anchor.y { anchor.y - hh } else { anchor.y };
+                let doc = &mut self.docs[sel];
+                doc.placement = Some(Placement { page: self.page, x: x.clamp(0.0, (pw - w).max(0.0)), y: y.clamp(0.0, (ph - hh).max(0.0)) });
+                doc.size = Some(vec2(w, hh));
+            }
+            if h.drag_stopped() {
+                self.resizing = None;
+            }
         }
     }
 
@@ -744,7 +1310,7 @@ impl App {
         }
         i18n::set(lang);
         i18n::save(lang);
-        self.stamp_tex = None;
+        self.styles.reload();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(t().window_title.into()));
     }
 
@@ -760,11 +1326,23 @@ impl App {
                 let color = match level {
                     Level::Info => ui.visuals().text_color(),
                     Level::Ok => Color32::from_rgb(40, 170, 80),
+                Level::Warn => Color32::from_rgb(220, 150, 0),
                     Level::Err => Color32::from_rgb(210, 60, 60),
                 };
                 ui.label(RichText::new(msg).color(color).monospace().small());
             }
         });
+    }
+}
+
+/// Reads and inspects a PDF; an encrypted one that still needs a (different) password reports why.
+fn inspect_pdf(path: &Path, password: Option<&str>) -> (Result<PdfInfo, String>, Option<pdf::Locked>) {
+    match std::fs::read(path).map_err(anyhow::Error::from).and_then(|b| pdf::inspect(&b, password)) {
+        Ok(info) => (Ok(info), None),
+        Err(e) => {
+            let locked = e.downcast_ref::<pdf::Locked>().copied();
+            (Err(format!("{e:#}")), locked)
+        }
     }
 }
 
@@ -796,6 +1374,17 @@ impl eframe::App for App {
         egui::Panel::left("docs").resizable(true).default_size(320.0).size_range(240.0..=480.0).show(ui, |ui| self.documents_panel(ui));
         egui::Panel::right("settings").resizable(true).default_size(360.0).size_range(320.0..=520.0).show(ui, |ui| self.settings_panel(ui, ctx));
         egui::CentralPanel::default().show(ui, |ui| self.preview_panel(ui, ctx));
+
+        self.password_window(ctx);
+        self.verify_window(ctx);
+        let data = self.stamp_data();
+        self.styles.windows(ctx, &data, &self.previewer);
+        for note in self.styles.take_notes() {
+            match note {
+                style_ui::Note::Ok(m) => self.push(Level::Ok, m),
+                style_ui::Note::Err(m) => self.push(Level::Err, m),
+            }
+        }
 
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
@@ -846,6 +1435,14 @@ fn reveal(p: &Path) {
     {
         let dir = p.parent().unwrap_or_else(|| Path::new("."));
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+fn human_size(b: u64) -> String {
+    match b {
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / 1024.0),
+        b => format!("{b} B"),
     }
 }
 
