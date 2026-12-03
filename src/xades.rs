@@ -24,6 +24,16 @@ pub enum Mode {
     Enveloped,
     /// A separate signature document; the data file is referenced by its name.
     Detached,
+    /// Inside an ODF package (`META-INF/documentsignatures.xml`), see [`crate::odf`].
+    Odf,
+}
+
+/// A reference to signed data: transform algorithms, SHA-256 digest and MIME type.
+pub struct DataRef {
+    pub uri: String,
+    pub transforms: Vec<&'static str>,
+    pub digest: Vec<u8>,
+    pub mime: &'static str,
 }
 
 /// Format used for XML files in the UI.
@@ -83,44 +93,57 @@ fn canonical_first(xml_text: &str, ns: &str, local: &str) -> Result<Vec<u8>> {
     Ok(xml::canonicalize(&doc, node, &C14n { exclusive: true, ..Default::default() }, None))
 }
 
-/// Builds the `<ds:Signature>` element (as text). `data_ref` is the reference to the signed data:
-/// (URI, transforms, SHA-256 digest, MIME type).
-fn build_signature(data_uri: &str, enveloped: bool, data_digest: &[u8], mime: &str, signer: &SignerCert, sign: &dyn Fn(&[u8]) -> Result<Vec<u8>>, timestamp: Option<Timestamper>) -> Result<String> {
-    let (sid, rid, pid, vid, tid) = (new_id(), new_id(), new_id(), new_id(), new_id());
+/// Builds the `<ds:Signature>` element (as text) over `refs`.
+pub fn build_signature(refs: &[DataRef], signer: &SignerCert, sign: &dyn Fn(&[u8]) -> Result<Vec<u8>>, timestamp: Option<Timestamper>) -> Result<String> {
+    let (sid, pid, vid, tid) = (new_id(), new_id(), new_id(), new_id());
+    let rids: Vec<String> = refs.iter().map(|_| new_id()).collect();
     let sig_alg = match signer.alg {
         KeyAlg::Rsa => "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
         KeyAlg::Ecdsa => "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
     };
     let time = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
     let cert_digest = b64(&Sha256::digest(&signer.der));
+    let formats: String = refs
+        .iter()
+        .zip(&rids)
+        .map(|(r, rid)| format!(r##"<xades:DataObjectFormat ObjectReference="#{rid}"><xades:MimeType>{}</xades:MimeType></xades:DataObjectFormat>"##, r.mime))
+        .collect();
     let props = format!(
         concat!(
             r#"<xades:SignedProperties Id="{pid}"><xades:SignedSignatureProperties><xades:SigningTime>{time}</xades:SigningTime>"#,
             r#"<xades:SigningCertificateV2><xades:Cert><xades:CertDigest><ds:DigestMethod Algorithm="{sha}"/><ds:DigestValue>{cd}</ds:DigestValue></xades:CertDigest></xades:Cert></xades:SigningCertificateV2>"#,
-            r##"</xades:SignedSignatureProperties><xades:SignedDataObjectProperties><xades:DataObjectFormat ObjectReference="#{rid}"><xades:MimeType>{mime}</xades:MimeType></xades:DataObjectFormat></xades:SignedDataObjectProperties></xades:SignedProperties>"##
+            r##"</xades:SignedSignatureProperties><xades:SignedDataObjectProperties>{formats}</xades:SignedDataObjectProperties></xades:SignedProperties>"##
         ),
         pid = pid,
         time = time,
         sha = SHA256,
         cd = cert_digest,
-        rid = rid,
-        mime = mime,
+        formats = formats,
     );
-    let transforms = if enveloped { format!(r#"<ds:Transforms><ds:Transform Algorithm="{ENVELOPED}"/><ds:Transform Algorithm="{EXC_C14N}"/></ds:Transforms>"#) } else { String::new() };
+    let data_refs: String = refs
+        .iter()
+        .zip(&rids)
+        .map(|(r, rid)| {
+            let list: String = r.transforms.iter().map(|a| format!(r#"<ds:Transform Algorithm="{a}"/>"#)).collect();
+            let transforms = if list.is_empty() { list } else { format!("<ds:Transforms>{list}</ds:Transforms>") };
+            format!(
+                r#"<ds:Reference Id="{rid}" URI="{}">{transforms}<ds:DigestMethod Algorithm="{SHA256}"/><ds:DigestValue>{}</ds:DigestValue></ds:Reference>"#,
+                xml_escape(&r.uri),
+                b64(&r.digest)
+            )
+        })
+        .collect();
     let signed_info = |props_digest: &str| {
         format!(
             concat!(
                 r#"<ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{exc}"/><ds:SignatureMethod Algorithm="{alg}"/>"#,
-                r#"<ds:Reference Id="{rid}" URI="{uri}">{tr}<ds:DigestMethod Algorithm="{sha}"/><ds:DigestValue>{dd}</ds:DigestValue></ds:Reference>"#,
+                "{data_refs}",
                 r##"<ds:Reference Type="{sp}" URI="#{pid}"><ds:Transforms><ds:Transform Algorithm="{exc}"/></ds:Transforms><ds:DigestMethod Algorithm="{sha}"/><ds:DigestValue>{pd}</ds:DigestValue></ds:Reference></ds:SignedInfo>"##
             ),
             exc = EXC_C14N,
             alg = sig_alg,
-            rid = rid,
-            uri = xml_escape(data_uri),
-            tr = transforms,
+            data_refs = data_refs,
             sha = SHA256,
-            dd = b64(data_digest),
             sp = SIGNED_PROPERTIES,
             pid = pid,
             pd = props_digest,
@@ -150,18 +173,21 @@ fn build_signature(data_uri: &str, enveloped: bool, data_digest: &[u8], mime: &s
 }
 
 /// Signs `data` (the file `file_name`). Enveloped: returns the XML document with the signature
-/// added; detached: returns the signature document.
+/// added; detached: returns the signature document; ODF: the package with the signature added.
 pub fn sign(data: &[u8], file_name: &str, mode: Mode, signer: &SignerCert, sign: &dyn Fn(&[u8]) -> Result<Vec<u8>>, timestamp: Option<Timestamper>) -> Result<Vec<u8>> {
     match mode {
+        Mode::Odf => crate::odf::sign(data, signer, sign, timestamp),
         Mode::Detached => {
-            let sig = build_signature(&uri_encode(file_name), false, &Sha256::digest(data), mime_type(file_name), signer, sign, timestamp)?;
+            let data_ref = DataRef { uri: uri_encode(file_name), transforms: vec![], digest: Sha256::digest(data).to_vec(), mime: mime_type(file_name) };
+            let sig = build_signature(&[data_ref], signer, sign, timestamp)?;
             Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig}\n").into_bytes())
         }
         Mode::Enveloped => {
             let doc = xml::parse(data)?;
             let root = doc.root().ok_or_else(|| anyhow!("XML: no document element"))?;
             let digest = Sha256::digest(xml::canonicalize(&doc, 0, &C14n { exclusive: true, ..Default::default() }, None));
-            let sig = build_signature("", true, &digest, "text/xml", signer, sign, timestamp)?;
+            let data_ref = DataRef { uri: String::new(), transforms: vec![ENVELOPED, EXC_C14N], digest: digest.to_vec(), mime: "text/xml" };
+            let sig = build_signature(&[data_ref], signer, sign, timestamp)?;
             let node = &doc.nodes[root];
             let mut out = Vec::with_capacity(data.len() + sig.len() + 64);
             if node.end_tag == node.start {

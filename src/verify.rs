@@ -679,6 +679,32 @@ pub fn verify_asic(bytes: &[u8]) -> Result<Vec<Report>> {
     Ok(reports)
 }
 
+/// Signatures inside an ODF document. Every file of the package has to be covered; only
+/// `mimetype` and `META-INF/` may be missing (signatures made before OpenOffice 3.2, or macro
+/// signatures added later).
+pub fn verify_odf(bytes: &[u8]) -> Result<Vec<Report>> {
+    let v = &t().verify;
+    let entries = crate::odf::read_package(bytes)?;
+    let get = |name: &str| entries.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_slice());
+    let Some(xml) = get(crate::odf::SIGNATURES) else { bail!("{}", v.no_signatures) };
+    let resolve = |uri: &str| get(&percent_decode(uri)).map(<[u8]>::to_vec);
+    let mut reports = verify_xades(xml, &resolve)?;
+    for r in &mut reports {
+        r.level = format!("ODF {}", r.level);
+        let covered: Vec<String> = r.facts.iter().filter(|(k, _)| *k == v.files).map(|(_, f)| format!(", {f}, ")).collect();
+        let (meta, content): (Vec<String>, Vec<String>) = crate::odf::signed_files(&entries)
+            .map(|(n, _)| n.clone())
+            .filter(|n| !covered.iter().any(|c| c.contains(&format!(", {n}, "))))
+            .partition(|n| n == "mimetype" || n.starts_with("META-INF/"));
+        for (status, files) in [(Status::Fail, content), (Status::Warn, meta)] {
+            if !files.is_empty() {
+                r.checks.push(line(status, v.files_not_covered.replace("{files}", &files.join(", "))));
+            }
+        }
+    }
+    Ok(reports)
+}
+
 /// Whether the file type can be verified (PDFs are checked separately for signatures).
 /// XML file that contains an XML signature (reads at most the first 64 MB).
 pub fn is_signed_xml(path: &Path) -> bool {
@@ -705,6 +731,7 @@ pub fn verify_file(path: &Path, password: Option<&str>) -> Result<Vec<Report>> {
             verify_xades(&std::fs::read(path)?, &resolve)
         }
         "pdf" => verify_pdf(&std::fs::read(path)?, password),
+        _ if crate::odf::is_odf(path) => verify_odf(&std::fs::read(path)?),
         "p7s" | "p7m" => verify_cades(path),
         "asice" | "sce" | "asics" | "scs" => verify_asic(&std::fs::read(path)?),
         _ => bail!("{}", t().verify.no_signatures),
