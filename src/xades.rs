@@ -26,6 +26,8 @@ pub enum Mode {
     Detached,
     /// Inside an ODF package (`META-INF/documentsignatures.xml`), see [`crate::odf`].
     Odf,
+    /// Inside an OOXML package (`_xmlsignatures/sigN.xml`), see [`crate::ooxml`].
+    Ooxml,
 }
 
 /// A reference to signed data: transform algorithms, SHA-256 digest and MIME type.
@@ -173,10 +175,12 @@ pub fn build_signature(refs: &[DataRef], signer: &SignerCert, sign: &dyn Fn(&[u8
 }
 
 /// Signs `data` (the file `file_name`). Enveloped: returns the XML document with the signature
-/// added; detached: returns the signature document; ODF: the package with the signature added.
+/// added; detached: returns the signature document; ODF / OOXML: the package with
+/// the signature added.
 pub fn sign(data: &[u8], file_name: &str, mode: Mode, signer: &SignerCert, sign: &dyn Fn(&[u8]) -> Result<Vec<u8>>, timestamp: Option<Timestamper>) -> Result<Vec<u8>> {
     match mode {
         Mode::Odf => crate::odf::sign(data, signer, sign, timestamp),
+        Mode::Ooxml => crate::ooxml::sign(data, signer, sign, timestamp),
         Mode::Detached => {
             let data_ref = DataRef { uri: uri_encode(file_name), transforms: vec![], digest: Sha256::digest(data).to_vec(), mime: mime_type(file_name) };
             let sig = build_signature(&[data_ref], signer, sign, timestamp)?;

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Creates test documents with LibreOffice, or validates ODF signatures with it (needs python3-uno).
+"""Creates test documents with LibreOffice, or validates ODF and OOXML signatures with it (needs python3-uno).
 
-  validate_odf.py create <dir>                  writes test.odt and test.ods
-  validate_odf.py verify <count> <file>...      every file has <count> valid, complete signatures
-  validate_odf.py invalid <file>...             no file has only valid, complete signatures
+  validate_office.py create <dir>                  writes test.odt, test.ods, test.docx and test.xlsx
+  validate_office.py verify <count> <file>...      every file has <count> valid, complete signatures
+  validate_office.py invalid <file>...             no file has only valid, complete signatures
 """
 import os
 import subprocess
@@ -45,7 +45,9 @@ def create(ctx, out):
         # A Basic library adds XML files with a DOCTYPE to the package.
         doc.BasicLibraries.createLibrary("Standard") if not doc.BasicLibraries.hasByName("Standard") else None
         doc.BasicLibraries.getByName("Standard").insertByName("Module1", "Sub Main\nEnd Sub\n")
-        doc.storeToURL(uno.systemPathToFileUrl(os.path.abspath(f"{out}/test.{ext}")), (prop("FilterName", flt),))
+        office = ("docx", "MS Word 2007 XML") if ext == "odt" else ("xlsx", "Calc MS Excel 2007 XML")
+        for e, f in [(ext, flt), office]:
+            doc.storeToURL(uno.systemPathToFileUrl(os.path.abspath(f"{out}/test.{e}")), (prop("FilterName", f),))
         doc.close(True)
 
 
@@ -63,7 +65,10 @@ def signatures(ctx, path):
     for i in infos:
         signer = i.Signer.SubjectName if i.Signer else None
         print(f"{path}: valid={i.SignatureIsValid} partial={i.PartialDocumentSignature} signer={signer} date={i.SignatureDate}")
-    return [i.SignatureIsValid and not i.PartialDocumentSignature and i.Signer is not None for i in infos]
+    # LibreOffice calls every OOXML signature partial, those of MS Office too: the document
+    # properties and content types are never signed.
+    partial_ok = path.endswith((".docx", ".xlsx"))
+    return [i.SignatureIsValid and (partial_ok or not i.PartialDocumentSignature) and i.Signer is not None for i in infos]
 
 
 def main(args):
