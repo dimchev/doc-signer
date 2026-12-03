@@ -55,7 +55,8 @@ No Adobe, no cloud, no upload - a small native app for Windows and Linux.
 | **Password-protected PDF** | Signed PDF with the same encryption and passwords | PAdES | 🔑 *Enter password…* on the card |
 | **XML** (e-invoices, submissions) | Signature inside the XML (enveloped) or `file.xml.xades.xml` (detached) | XAdES (ETSI EN 319 132) | *XML files* |
 | **ODF** (odt, ods, odp, odg and templates) | Signature inside the document, shown by LibreOffice and Collabora / Nextcloud Office; existing signatures are kept | XAdES in `META-INF/documentsignatures.xml` (ODF 1.2) | *ODF documents* |
-| **Any file** (docx, xlsx, images, zip, ...) | `file.ext.p7s` (separate) or `file.ext.p7m` (file embedded) | CAdES (ETSI EN 319 122) | *Other files* |
+| **MS Office** (docx, xlsx, pptx, their macro and template variants) | Signature inside the document, as MS Office makes it; existing signatures are kept | OPC digital signature with XAdES (ECMA-376 part 2, MS-OFFCRYPTO) | *MS Office documents* |
+| **Any file** (images, zip, ...) | `file.ext.p7s` (separate) or `file.ext.p7m` (file embedded) | CAdES (ETSI EN 319 122) | *Other files* |
 | **Several files at once** | One `.asice` ZIP with a manifest and one signature | ASiC-E (ETSI EN 319 162) | *Other files → .asice* |
 
 Signed files are never overwritten by accident: `file.ext.p7s`, `file.ext (2).p7s`, ...
@@ -213,7 +214,7 @@ python scripts/validate_signature.py file.pdf.signed.pdf signer-or-root.crt [--e
 python scripts/validate_xades.py file.xml.signed.xml root.crt
 ```
 
-Helper scripts: `scripts/ltv_pki.sh` (test CA with CRL and OCSP responder on 127.0.0.1, used in CI), `scripts/make_encrypted_fixtures.py` (pikepdf) and `scripts/make_xades_fixtures.py` (signxml). `scripts/validate_odf.py` creates ODF test documents and validates their signatures with LibreOffice (python3-uno).
+Helper scripts: `scripts/ltv_pki.sh` (test CA with CRL and OCSP responder on 127.0.0.1, used in CI), `scripts/make_encrypted_fixtures.py` (pikepdf) and `scripts/make_xades_fixtures.py` (signxml). `scripts/validate_office.py` creates ODF and OOXML test documents and validates their signatures with LibreOffice (python3-uno).
 
 </details>
 
@@ -226,7 +227,7 @@ Helper scripts: `scripts/ltv_pki.sh` (test CA with CRL and OCSP responder on 127
 - RSA and ECDSA keys (ECDSA on Windows only as CNG keys; legacy CSP keys are RSA-only).
 - ASiC-E containers are created and verified, not extended; up to 4 GB (no ZIP64).
 - ODF: documents saved with a password cannot be signed inside the document; documents containing files with non-ASCII or some special characters in their names (e.g. a macro module with a Cyrillic name) are refused, as LibreOffice cannot verify them; macro-only signatures are not created.
-- Not yet: signatures inside OOXML (MS Office) documents - see [#40](https://github.com/dimchev/doc-signer/issues/40).
+- OOXML: password-protected documents cannot be signed inside the document; no visible signature lines. As in MS Office, the document properties are not signed. Editing the document in Office removes the signature.
 
 ## 🧩 Built with
 

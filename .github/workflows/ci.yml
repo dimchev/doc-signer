@@ -113,19 +113,19 @@ jobs:
             DOC_SIGNER_TEST_XML="$GITHUB_WORKSPACE/ci-test/invoice.xml" cargo test xades_with -- --include-ignored --nocapture
           python scripts/validate_xades.py ci-test/invoice.xml.signed.xml ci-test/xades-pki/root.pem
 
-      # Signatures inside ODF documents (#39), validated by LibreOffice itself.
-      - name: E2E ODF signatures validated with LibreOffice
+      # Signatures inside ODF (#39) and OOXML (#40) documents, validated by LibreOffice itself.
+      - name: E2E ODF and OOXML signatures validated with LibreOffice
         run: |
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc python3-uno
           mkdir -p ci-test/odf
-          /usr/bin/python3 scripts/validate_odf.py create ci-test/odf
+          /usr/bin/python3 scripts/validate_office.py create ci-test/odf
           THUMB=$(openssl x509 -in ci-test/xades-pki/leaf.pem -outform der | openssl sha1 | awk '{print $NF}' | tr '[:lower:]' '[:upper:]')
           for ext in odt ods; do
             DOC_SIGNER_CERTS_DIR="$GITHUB_WORKSPACE/ci-test/xades-certs" DOC_SIGNER_PASS=test DOC_SIGNER_THUMB="$THUMB" \
               DOC_SIGNER_TEST_ODF="$GITHUB_WORKSPACE/ci-test/odf/test.$ext" cargo test odf_with -- --include-ignored --nocapture
           done
-          /usr/bin/python3 scripts/validate_odf.py verify 2 ci-test/odf/test.odt.signed.odt ci-test/odf/test.ods.signed.ods
+          /usr/bin/python3 scripts/validate_office.py verify 2 ci-test/odf/test.odt.signed.odt ci-test/odf/test.ods.signed.ods
           python - ci-test/odf/test.odt.signed.odt ci-test/odf/tampered.odt <<'PY'
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as src, zipfile.ZipFile(sys.argv[2], "w") as dst:
@@ -133,7 +133,19 @@ jobs:
                   data = src.read(f)
                   dst.writestr(f, data.replace(b"Doc Signer", b"Doc Forger") if f.filename == "content.xml" else data)
           PY
-          /usr/bin/python3 scripts/validate_odf.py invalid ci-test/odf/tampered.odt
+          for ext in docx xlsx; do
+            DOC_SIGNER_CERTS_DIR="$GITHUB_WORKSPACE/ci-test/xades-certs" DOC_SIGNER_PASS=test DOC_SIGNER_THUMB="$THUMB" \
+              DOC_SIGNER_TEST_OOXML="$GITHUB_WORKSPACE/ci-test/odf/test.$ext" cargo test ooxml_with -- --include-ignored --nocapture
+          done
+          /usr/bin/python3 scripts/validate_office.py verify 2 ci-test/odf/test.docx.signed.docx ci-test/odf/test.xlsx.signed.xlsx
+          python - ci-test/odf/test.docx.signed.docx ci-test/odf/tampered.docx <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as src, zipfile.ZipFile(sys.argv[2], "w") as dst:
+              for f in src.infolist():
+                  data = src.read(f)
+                  dst.writestr(f, data.replace(b"Doc Signer", b"Doc Forger") if f.filename == "word/document.xml" else data)
+          PY
+          /usr/bin/python3 scripts/validate_office.py invalid ci-test/odf/tampered.odt ci-test/odf/tampered.docx
 
       # Any file as CAdES .p7s / .p7m, verified by OpenSSL (#35).
       - name: E2E .p7s / .p7m verified with OpenSSL

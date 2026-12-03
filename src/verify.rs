@@ -705,6 +705,84 @@ pub fn verify_odf(bytes: &[u8]) -> Result<Vec<Report>> {
     Ok(reports)
 }
 
+/// Signatures inside an OOXML document (MS Office). The parts are referenced in a `Manifest` in an
+/// object that the signature covers; document properties are not signed. Parts and relationships
+/// that are not covered are only a warning, as Office itself leaves some out.
+pub fn verify_ooxml(bytes: &[u8]) -> Result<Vec<Report>> {
+    use crate::ooxml;
+    use crate::xades::NS_DS;
+    let v = &t().verify;
+    let entries = ooxml::read_package(bytes)?;
+    let get = |name: &str| entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, d)| d.as_slice());
+    let types = ooxml::ContentTypes::parse(get(ooxml::CONTENT_TYPES).unwrap_or_default())?;
+    let mut reports = Vec::new();
+    for (sig_name, sig_xml) in entries.iter().filter(|(n, _)| ooxml::is_signature(n)) {
+        let doc = crate::xml::parse(sig_xml)?;
+        let root = doc.root().filter(|&r| doc.is(r, NS_DS, "Signature")).ok_or_else(|| anyhow!("{sig_name}: Signature"))?;
+        let mut found = verify_xades(sig_xml, &|_| None)?;
+        if found.len() != 1 {
+            bail!("{sig_name}: {} signatures", found.len());
+        }
+        let mut r = found.remove(0);
+        r.title = format!("{} ({})", r.title, sig_name.trim_start_matches("_xmlsignatures/"));
+        r.level = format!("OOXML {}", r.level);
+
+        // Manifests count only directly in an object referenced by SignedInfo.
+        let signed_objects = doc.child(root, NS_DS, "SignedInfo").into_iter().flat_map(|si| doc.elements(si)).filter_map(|e| doc.attr(e, "URI")?.strip_prefix('#')).filter_map(|id| doc.by_id(id));
+        let manifests = signed_objects.filter(|&o| doc.is(o, NS_DS, "Object")).filter_map(|o| doc.child(o, NS_DS, "Manifest"));
+        let (mut covered, mut covered_rels, mut bad) = (Vec::new(), Vec::new(), Vec::new());
+        for re in manifests.flat_map(|m| doc.elements(m)) {
+            let uri = doc.attr(re, "URI").unwrap_or_default();
+            let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+            let name = path.trim_start_matches('/').to_string();
+            let same_type = query.strip_prefix("ContentType=").is_some_and(|ct| types.of(&name).is_some_and(|x| x.eq_ignore_ascii_case(ct)));
+            let digest = (|| {
+                let part = get(&name)?;
+                let mut data = part.to_vec();
+                for tf in doc.child(re, NS_DS, "Transforms").into_iter().flat_map(|t| doc.elements(t)) {
+                    if doc.attr(tf, "Algorithm") == Some(ooxml::REL_TRANSFORM) {
+                        let of = |local: &str| -> Vec<String> { doc.elements(tf).filter(|&e| doc.is(e, ooxml::NS_MDSSI, local)).filter_map(|e| doc.attr(e, if local == "RelationshipReference" { "SourceId" } else { "SourceType" }).map(str::to_string)).collect() };
+                        let (ids, kinds) = (of("RelationshipReference"), of("RelationshipsGroupReference"));
+                        let keep = |x: &ooxml::Relationship| ids.contains(&x.id) || kinds.contains(&x.kind);
+                        data = ooxml::transform_relationships(&data, &keep).ok()?;
+                        covered_rels.extend(ooxml::relationships(part).ok()?.into_iter().filter(|x| keep(x)).map(|x| (name.to_ascii_lowercase(), x.id)));
+                    } else {
+                        let opts = c14n_of(&doc, tf)?;
+                        data = crate::xml::canonicalize(&crate::xml::parse(&data).ok()?, 0, &opts, None);
+                    }
+                }
+                let h = xml_hash(doc.child(re, NS_DS, "DigestMethod").and_then(|d| doc.attr(d, "Algorithm"))?)?;
+                Some(h.digest(&data) == b64_text(&doc.text(doc.child(re, NS_DS, "DigestValue")?))?)
+            })();
+            if !same_type || digest != Some(true) {
+                bad.push(name.clone());
+            }
+            covered.push(name);
+        }
+        if covered.is_empty() || !bad.is_empty() {
+            r.checks[0] = line(Status::Fail, format!("{} ({})", v.integrity_fail, if bad.is_empty() { "Manifest".into() } else { bad.join(", ") }));
+        }
+        let mut missing: Vec<String> = Vec::new();
+        for (name, data) in entries.iter().filter(|(n, _)| ooxml::is_signed_part(n)) {
+            if ooxml::is_rels(name) {
+                let rels = ooxml::relationships(data)?;
+                missing.extend(rels.iter().filter(|x| x.is_signed() && !covered_rels.contains(&(name.to_ascii_lowercase(), x.id.clone()))).map(|x| format!("{name}#{}", x.id)));
+            } else if !covered.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                missing.push(name.clone());
+            }
+        }
+        if !missing.is_empty() {
+            r.checks.push(line(Status::Warn, v.files_not_covered.replace("{files}", &missing.join(", "))));
+        }
+        r.facts.push((v.files.into(), covered.join(", ")));
+        reports.push(r);
+    }
+    if reports.is_empty() {
+        bail!("{}", v.no_signatures);
+    }
+    Ok(reports)
+}
+
 /// Whether the file type can be verified (PDFs are checked separately for signatures).
 /// XML file that contains an XML signature (reads at most the first 64 MB).
 pub fn is_signed_xml(path: &Path) -> bool {
@@ -732,6 +810,7 @@ pub fn verify_file(path: &Path, password: Option<&str>) -> Result<Vec<Report>> {
         }
         "pdf" => verify_pdf(&std::fs::read(path)?, password),
         _ if crate::odf::is_odf(path) => verify_odf(&std::fs::read(path)?),
+        _ if crate::ooxml::is_ooxml(path) => verify_ooxml(&std::fs::read(path)?),
         "p7s" | "p7m" => verify_cades(path),
         "asice" | "sce" | "asics" | "scs" => verify_asic(&std::fs::read(path)?),
         _ => bail!("{}", t().verify.no_signatures),

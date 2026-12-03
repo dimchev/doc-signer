@@ -19,6 +19,7 @@ mod verify;
 mod xml;
 mod x509;
 mod odf;
+mod ooxml;
 mod xades;
 
 use std::path::{Path, PathBuf};
@@ -135,6 +136,8 @@ struct App {
     xml_format: xades::XmlFormat,
     /// Sign ODF documents natively (otherwise like any other file).
     odf_native: bool,
+    /// The same for OOXML (MS Office) documents.
+    ooxml_native: bool,
     styles: style_ui::StyleUi,
     /// Corner being dragged on the page preview and the fixed opposite corner (page points).
     resizing: Option<(usize, egui::Pos2)>,
@@ -176,6 +179,7 @@ impl App {
             cades_format: cades::Format::from_code(settings::get("cades").as_deref().unwrap_or("p7s")),
             xml_format: xades::XmlFormat::from_code(settings::get("xades").as_deref().unwrap_or("enveloped")),
             odf_native: settings::get("odf").as_deref() != Some("cades"),
+            ooxml_native: settings::get("ooxml").as_deref() != Some("cades"),
             styles: style_ui::StyleUi::new(),
             resizing: None,
             output: Output::Suffix,
@@ -263,7 +267,7 @@ impl App {
             return;
         }
         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let sig_file = verify::is_signature_file(&path) || verify::is_signed_xml(&path) || odf::is_signed(&path);
+        let sig_file = verify::is_signature_file(&path) || verify::is_signed_xml(&path) || odf::is_signed(&path) || ooxml::is_signed(&path);
         let (info, locked) = if is_pdf {
             inspect_pdf(&path, None)
         } else {
@@ -343,6 +347,9 @@ impl App {
         if !d.pdf && odf::is_odf(&d.path) {
             return self.odf_native.then_some(xades::Mode::Odf);
         }
+        if !d.pdf && ooxml::is_ooxml(&d.path) {
+            return self.ooxml_native.then_some(xades::Mode::Ooxml);
+        }
         if d.pdf || !xades::is_xml(&d.path) {
             return None;
         }
@@ -353,12 +360,12 @@ impl App {
         }
     }
 
-    /// Enveloped and ODF: like PDFs (suffix or overwrite); detached: `name.xml.xades.xml`.
+    /// Enveloped, ODF and OOXML: like PDFs (suffix or overwrite); detached: `name.xml.xades.xml`.
     fn xades_output_path(&self, src: &Path, mode: xades::Mode) -> PathBuf {
         let dir = src.parent().unwrap_or(Path::new("."));
         let (base, ext) = match mode {
-            xades::Mode::Enveloped | xades::Mode::Odf if self.output == Output::Overwrite => return src.to_path_buf(),
-            xades::Mode::Odf => (format!("{}{}", src.file_stem().unwrap_or_default().to_string_lossy(), self.suffix), src.extension().and_then(|e| e.to_str()).unwrap_or("odt")),
+            xades::Mode::Enveloped | xades::Mode::Odf | xades::Mode::Ooxml if self.output == Output::Overwrite => return src.to_path_buf(),
+            xades::Mode::Odf | xades::Mode::Ooxml => (format!("{}{}", src.file_stem().unwrap_or_default().to_string_lossy(), self.suffix), src.extension().and_then(|e| e.to_str()).unwrap_or("odt")),
             xades::Mode::Enveloped => (format!("{}{}", src.file_stem().unwrap_or_default().to_string_lossy(), self.suffix), "xml"),
             xades::Mode::Detached => (src.file_name().unwrap_or_default().to_string_lossy().into_owned(), "xades.xml"),
         };
@@ -663,7 +670,7 @@ impl App {
                         (Ok(_), _) if !doc.pdf => {
                             let size = human_size(doc.bytes);
                             let text = match (xades::is_xml(&doc.path), self.xml_format) {
-                                _ if self.odf_native && odf::is_odf(&doc.path) => t().odf_detail.replace("{size}", &size),
+                                _ if (self.odf_native && odf::is_odf(&doc.path)) || (self.ooxml_native && ooxml::is_ooxml(&doc.path)) => t().odf_detail.replace("{size}", &size),
                                 (true, xades::XmlFormat::Enveloped) => t().xml_detail_enveloped.replace("{size}", &size),
                                 (true, xades::XmlFormat::Detached) => t().xml_detail_detached.replace("{size}", &size),
                                 _ => t().other_file.replace("{size}", &size).replace("{ext}", self.cades_format.extension()),
@@ -1071,6 +1078,16 @@ impl App {
                     settings::set("odf", if self.odf_native { "native" } else { "cades" });
                 }
             }
+            if self.docs.iter().any(|d| !d.pdf && ooxml::is_ooxml(&d.path)) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t().ooxml_files).strong());
+                let before = self.ooxml_native;
+                ui.radio_value(&mut self.ooxml_native, true, t().ooxml_native).on_hover_text(t().ooxml_hint);
+                ui.radio_value(&mut self.ooxml_native, false, t().xades_as_other);
+                if self.ooxml_native != before {
+                    settings::set("ooxml", if self.ooxml_native { "native" } else { "cades" });
+                }
+            }
             ui.checkbox(&mut self.open_folder_after, t().open_folder);
 
             ui.add_space(12.0);
@@ -1124,6 +1141,7 @@ impl App {
         if !self.docs[sel].pdf {
             let msg = match self.xades_mode(&self.docs[sel]) {
                 Some(xades::Mode::Odf) => t().odf_hint.to_string(),
+                Some(xades::Mode::Ooxml) => t().ooxml_hint.to_string(),
                 Some(_) => t().xades_hint.to_string(),
                 None => t().no_preview_other.replace("{ext}", self.cades_format.extension()),
             };
