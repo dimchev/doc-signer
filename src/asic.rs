@@ -170,14 +170,14 @@ pub fn read_zip(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 
 /// Minimal ZIP writer (no ZIP64): stored or deflated entries, UTF-8 names.
 #[derive(Default)]
-struct ZipWriter {
+pub(crate) struct ZipWriter {
     out: Vec<u8>,
     central: Vec<u8>,
     count: u16,
 }
 
 impl ZipWriter {
-    fn add(&mut self, name: &str, data: &[u8], compress: bool) -> Result<()> {
+    pub(crate) fn add(&mut self, name: &str, data: &[u8], compress: bool) -> Result<()> {
         let mut crc = flate2::Crc::new();
         crc.update(data);
         let crc = crc.sum();
@@ -225,7 +225,7 @@ impl ZipWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<u8>> {
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>> {
         let cd_offset = self.out.len();
         if cd_offset + self.central.len() > u32::MAX as usize {
             bail!("the container would exceed 4 GB");
