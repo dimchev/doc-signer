@@ -1135,6 +1135,7 @@ mod tests {
             location: String::new(),
             contact: String::new(),
             time: Local::now(),
+            serial: String::new(),
         };
         let style = crate::style::builtins().remove(0);
         let image = stamp::render(&style, &data, 190.0, 62.0, 2.0);
@@ -1187,7 +1188,7 @@ mod tests {
     #[test]
     fn signs_encrypted_pdfs_with_encrypted_new_objects() {
         let signer = SignerCert { der: vec![0x30, 0], issuer_der: vec![0x30, 0], serial_be: vec![1], chain: vec![vec![0x30, 0]], alg: cms::KeyAlg::Rsa };
-        let data = crate::style::StampData { name: "Тест Signer".into(), issuer: String::new(), reason: "Одобрено".into(), location: String::new(), contact: String::new(), time: Local::now() };
+        let data = crate::style::StampData { name: "Тест Signer".into(), issuer: String::new(), reason: "Одобрено".into(), location: String::new(), contact: String::new(), time: Local::now(), serial: String::new() };
         let cases = [("rc4-40-owner.pdf", None), ("rc4-128-user.pdf", Some("user")), ("aes-128-owner.pdf", None), ("aes-256-user.pdf", Some("user")), ("aes-256-no-signing.pdf", Some("owner"))];
         for (name, password) in cases {
             let input = fixture(name);
@@ -1291,6 +1292,7 @@ mod tests {
             location: location.clone(),
             contact: contact.clone(),
             time,
+            serial: String::new(),
         };
         let image = stamp::render(&style, &data, rect[2], rect[3], 4.0);
         let req = SignRequest { signer_name, reason, location, contact, time, visible: Some(Visible { page, rect, image }), password: password.clone() };

@@ -515,6 +515,7 @@ mod tests {
             location: "Sofia".into(),
             contact: String::new(),
             time: chrono::Local::now(),
+            serial: String::new(),
         }
     }
 
