@@ -14,6 +14,8 @@ pub struct CertInfo {
     pub not_after: DateTime<Local>,
     pub thumbprint: Vec<u8>,
     pub doc_signing: bool,
+    /// Colon-separated big-endian hex bytes, e.g. `"01:AB:CD:EF"`.
+    pub serial: String,
 }
 
 impl CertInfo {
