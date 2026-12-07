@@ -116,6 +116,8 @@ pub fn list_certificates() -> Result<Vec<crate::CertInfo>> {
                 continue;
             }
             let der = encoded(ctx);
+            let serial_bytes = std::slice::from_raw_parts(info.SerialNumber.pbData, info.SerialNumber.cbData as usize);
+            let serial = serial_bytes.iter().rev().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
             out.push(crate::CertInfo {
                 subject: name_string(ctx, 0),
                 issuer: name_string(ctx, CERT_NAME_ISSUER_FLAG),
@@ -123,6 +125,7 @@ pub fn list_certificates() -> Result<Vec<crate::CertInfo>> {
                 not_after: filetime_to_local(&info.NotAfter),
                 thumbprint: thumb,
                 doc_signing: super::has_doc_signing_eku(&der),
+                serial,
             });
         }
     }

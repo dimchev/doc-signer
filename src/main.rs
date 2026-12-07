@@ -216,6 +216,7 @@ impl App {
             location: self.location.clone(),
             contact: self.contact.clone(),
             time: Local::now(),
+            serial: cert.map(|c| c.serial.clone()).unwrap_or_default(),
         }
     }
 
@@ -472,6 +473,7 @@ impl App {
                             location: location.clone(),
                             contact: contact.clone(),
                             time,
+                            serial: cert.serial.clone(),
                         };
                         pdf::Visible { page, rect, image: stamp::render(&stamp_style, &data, rect[2], rect[3], 4.0) }
                     });

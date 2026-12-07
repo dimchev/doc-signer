@@ -281,6 +281,8 @@ pub struct StampData {
     pub location: String,
     pub contact: String,
     pub time: DateTime<Local>,
+    /// Certificate serial number, colon-separated hex bytes.
+    pub serial: String,
 }
 
 /// One rendered text line.
@@ -312,6 +314,7 @@ impl StampData {
             .replace("{location}", self.location.trim())
             .replace("{issuer}", &self.issuer)
             .replace("{contact}", self.contact.trim())
+            .replace("{serial}", &self.serial)
     }
 }
 
@@ -594,6 +597,7 @@ mod tests {
             location: String::new(),
             contact: String::new(),
             time: chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 11, 26, 9, 5, 0).unwrap(),
+            serial: "01:AB:CD".into(),
         }
     }
 
