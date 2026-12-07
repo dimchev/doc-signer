@@ -78,6 +78,12 @@ impl Entry {
         openssl::sha::sha1(&der).to_vec()
     }
 
+    fn serial_hex(&self) -> String {
+        self.cert.serial_number().to_bn()
+            .map(|bn| bn.to_vec().iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"))
+            .unwrap_or_default()
+    }
+
     fn info(&self) -> crate::CertInfo {
         let (not_before, not_after) = validity(&self.cert);
         crate::CertInfo {
@@ -87,6 +93,7 @@ impl Entry {
             not_after,
             thumbprint: self.thumbprint(),
             doc_signing: self.cert.to_der().is_ok_and(|der| super::has_doc_signing_eku(&der)),
+            serial: self.serial_hex(),
         }
     }
 

@@ -16,26 +16,34 @@ use crate::style::{self, Align, BorderStyle, Field, FieldKind, FontFamily, Image
 const CANVAS: egui::Vec2 = egui::Vec2::new(560.0, 200.0);
 
 struct DrawPad {
-    strokes: Vec<Vec<Pos2>>,
+    strokes: Vec<(Vec<Pos2>, bool)>,
     width: f32,
     color: [u8; 3],
+    eraser: bool,
 }
 
 impl DrawPad {
     fn new() -> Self {
-        DrawPad { strokes: Vec::new(), width: 2.5, color: [0x10, 0x20, 0x60] }
+        DrawPad { strokes: Vec::new(), width: 2.5, color: [0x10, 0x20, 0x60], eraser: false }
     }
 
     /// Smooth (Catmull-Rom) strokes with round caps, rendered at `image_src::MAX_SIDE` width and trimmed.
+    /// Eraser strokes are drawn in white, in the order they were made, so they erase pen strokes beneath them.
     fn rasterize(&self) -> Option<Raster> {
-        use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+        use tiny_skia::{BlendMode, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
         let s = image_src::MAX_SIDE as f32 / CANVAS.x;
         let mut pm = Pixmap::new((CANVAS.x * s) as u32, (CANVAS.y * s) as u32)?;
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(self.color[0], self.color[1], self.color[2], 255);
-        paint.anti_alias = true;
-        let stroke = Stroke { width: self.width * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-        for st in self.strokes.iter().filter(|st| !st.is_empty()) {
+        for (st, is_eraser) in self.strokes.iter().filter(|(st, _)| !st.is_empty()) {
+            let mut paint = Paint::default();
+            if *is_eraser {
+                paint.set_color_rgba8(0xFF, 0xFF, 0xFF, 0xFF);
+                paint.blend_mode = BlendMode::Source;
+            } else {
+                paint.set_color_rgba8(self.color[0], self.color[1], self.color[2], 255);
+            }
+            paint.anti_alias = true;
+            let stroke_w = if *is_eraser { self.width * 2.5 } else { self.width };
+            let stroke = Stroke { width: stroke_w * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
             let p: Vec<(f32, f32)> = st.iter().map(|q| (q.x * s, q.y * s)).collect();
             let mut pb = PathBuilder::new();
             pb.move_to(p[0].0, p[0].1);
@@ -499,32 +507,37 @@ impl StyleUi {
             let base_y = resp.rect.bottom() - 40.0;
             painter.line_segment([Pos2::new(resp.rect.left() + 20.0, base_y), Pos2::new(resp.rect.right() - 20.0, base_y)], (1.0, Color32::LIGHT_GRAY));
             if resp.drag_started() {
-                pad.strokes.push(Vec::new());
+                pad.strokes.push((Vec::new(), pad.eraser));
             }
             if (resp.dragged() || resp.drag_started())
                 && let Some(pos) = resp.interact_pointer_pos()
             {
                 let local = (pos - origin).to_pos2();
-                if let Some(st) = pad.strokes.last_mut() {
+                if let Some((st, _)) = pad.strokes.last_mut() {
                     if st.last().is_none_or(|l: &Pos2| l.distance(local) > 0.7) {
                         st.push(local);
                     }
                 }
             }
             let [r, g, b] = pad.color;
-            let stroke = egui::Stroke::new(pad.width, Color32::from_rgb(r, g, b));
-            for st in &pad.strokes {
+            let pen_stroke = egui::Stroke::new(pad.width, Color32::from_rgb(r, g, b));
+            let erase_stroke = egui::Stroke::new(pad.width * 2.5, Color32::WHITE);
+            for (st, is_eraser) in &pad.strokes {
+                let stroke = if *is_eraser { erase_stroke } else { pen_stroke };
                 let pts: Vec<Pos2> = st.iter().map(|p| origin + p.to_vec2()).collect();
                 if pts.len() == 1 {
-                    painter.circle_filled(pts[0], pad.width / 2.0, stroke.color);
+                    painter.circle_filled(pts[0], stroke.width / 2.0, stroke.color);
                 } else {
                     painter.add(egui::Shape::line(pts, stroke));
                 }
             }
             ui.horizontal(|ui| {
-                ui.label(ts.pen);
-                ui.add(egui::Slider::new(&mut pad.width, 1.0..=8.0));
-                ui.color_edit_button_srgb(&mut pad.color);
+                ui.selectable_value(&mut pad.eraser, false, ts.pen);
+                ui.selectable_value(&mut pad.eraser, true, ts.eraser);
+                ui.add_enabled_ui(!pad.eraser, |ui| {
+                    ui.add(egui::Slider::new(&mut pad.width, 1.0..=8.0));
+                    ui.color_edit_button_srgb(&mut pad.color);
+                });
                 if ui.add_enabled(!pad.strokes.is_empty(), egui::Button::new(ts.undo)).clicked() {
                     pad.strokes.pop();
                 }
@@ -536,7 +549,7 @@ impl StyleUi {
                 if ui.button(ts.cancel).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     done = Some(false);
                 }
-                let ok = !pad.strokes.is_empty();
+                let ok = pad.strokes.iter().any(|(st, eraser)| !eraser && !st.is_empty());
                 if ui.add_enabled(ok, egui::Button::new(RichText::new(ts.use_drawing).strong())).clicked()
                     || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
